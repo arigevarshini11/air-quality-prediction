@@ -6,10 +6,12 @@ B.Tech major-project code for exploring regression approaches to estimate PM2.5 
 
 The repository contains:
 - `AirQuality.py`: data preparation, chronological train/test split, model fitting, and metric/plot generation.
-- `GAKELM.py`: a custom ELM-style regressor built on the `sklearn-extensions` random hidden-layer implementation.
-- `air_quality_utils.py`: reusable preprocessing and regression-metric functions with tests.
+- `elm_model.py`: a small random-feature Extreme Learning Machine (ELM) regressor with regularised least-squares output weights.
+- `GAKELM.py`: a compatibility note/module explaining why the former `GeneticELMRegressor` label was not supported by the actual implementation.
+- `air_quality_utils.py`: reusable chronological splitting, train-only imputation/scaling, sequence construction, and regression metrics.
+- `tests/`: offline unit tests for preprocessing, metrics, and the ELM estimator.
 
-**Important algorithm note:** although the class in `GAKELM.py` is named `GeneticELMRegressor`, the committed implementation does not contain a genetic-algorithm population, fitness-selection, crossover, or mutation loop. It currently fits a random hidden layer and solves the output weights using a pseudoinverse (or an optional supplied regressor). Until a real GA optimisation loop is implemented and evaluated, describe this repository as an ELM-style regression implementation rather than claiming that the code demonstrates GA optimisation.
+**Important algorithm note:** the earlier class called `GeneticELMRegressor` did not contain a genetic-algorithm population, selection, crossover, or mutation loop. The current comparison script therefore uses a clearly named random-feature ELM baseline (`RandomFeatureELMRegressor`) and does not claim that a GA optimiser has been implemented. A genuine GA-based optimisation method would need to be implemented and evaluated separately before describing this project as GA-optimised ELM.
 
 ## Dataset
 
@@ -25,7 +27,7 @@ The script drops rows with a missing target, imputes missing predictor values us
 
 ## Environment and setup
 
-Use a Python environment compatible with the legacy `sklearn-extensions` dependency. The exact supported Python / scikit-learn combination has not yet been validated in a clean environment; check package installation before relying on reproducibility.
+Use Python 3.11. The primary runtime dependencies are pinned in `requirements.txt`. The offline utility tests do not require TensorFlow and use the lighter test dependencies in `requirements-dev.txt`.
 
 ```bash
 git clone https://github.com/arigevarshini11/air-quality-prediction.git
@@ -56,7 +58,7 @@ Run from the repository root:
 python AirQuality.py
 ```
 
-The script prints model metrics and generates diagnostic plots. Model output files are written under `model/`.
+The script prints metrics for SVR, the random-feature ELM baseline, and (unless `--skip-bilstm` is supplied) a BiLSTM. Generated metrics, predictions, plots, and the saved BiLSTM model are written under `outputs/`. The original dataset and generated outputs are not committed.
 
 ## Preprocessing and evaluation protocol
 
@@ -83,7 +85,7 @@ No model performance values are published in this README because the original da
 The preprocessing and metric utilities have offline unit tests:
 
 ```bash
-python -m pip install pytest pandas numpy scikit-learn
+python -m pip install -r requirements-dev.txt
 python -m pytest -q
 ```
 
@@ -92,8 +94,8 @@ These tests validate the split/scaling/metric calculations with small synthetic 
 ## Limitations and next steps
 
 - Add the dataset source citation, licence, exact version, and a column/data dictionary.
-- Validate a supported Python and dependency matrix; `sklearn-extensions` is an older dependency.
-- Implement a genuine genetic search if GA-optimised ELM is part of the intended contribution.
+- Validate the pinned dependency set in a clean Python 3.11 environment with the original dataset.
+- Implement and separately evaluate a genuine genetic search if GA-optimised ELM is part of the intended contribution.
 - Add repeated temporal holdout or rolling-origin evaluation.
 - Record results only after executing the corrected pipeline and preserve the random seeds / environment.
 - Consider a model card describing intended use, data limitations, and forecast horizon.
