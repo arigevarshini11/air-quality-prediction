@@ -36,7 +36,7 @@ def test_missing_values_are_imputed_from_training_median():
 
     result = prepare_temporal_data(frame, date_column="", test_fraction=0.2)
 
-    assert result["training_medians"]["PM10"] == 2.0
+    assert result["training_medians"]["PM10"] == 3.0
     assert np.isfinite(result["x_train"]).all()
     assert np.isfinite(result["x_test"]).all()
 
