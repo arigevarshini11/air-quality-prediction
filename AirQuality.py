@@ -1,182 +1,184 @@
-# Transcribed from the Jupyter notebook screenshots (Figures 4.3.1 - 4.3.13).
-# Cells are separated with "# %%" so this can also be opened as a notebook in VS Code / Spyder.
+"""Chronological PM2.5 regression comparison using common lookback windows.
 
-# %% Fig 4.3.1 - import packages and classes
-import os
-import math
+Run from the repository root after placing Dataset/Dataset.csv in place.
+All compared models receive the same historical feature windows and predict
+the target at the end of each window. The final chronological holdout is not
+used for training or validation.
+"""
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+
+import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
-import matplotlib.pyplot as plt
-from sklearn import svm
-from sklearn.preprocessing import MinMaxScaler
-from sklearn.metrics import mean_squared_error
-from sklearn.model_selection import train_test_split
-from sklearn_extensions.extreme_learning_machines import elm
-from keras.models import Sequential, load_model
-from keras.layers import Dense, LSTM, Dropout, Bidirectional
-from keras.callbacks import ModelCheckpoint
+from sklearn.svm import SVR
 
-from GAKELM import GeneticELMRegressor  # genetic algorithm based ELM
-
-# %% Fig 4.3.2 - scalers and interpolation function
-np.set_printoptions(suppress=True)
-
-sc1 = MinMaxScaler(feature_range=(0, 1))  # normalize training data
-sc2 = MinMaxScaler(feature_range=(0, 1))  # normalize label data
+from air_quality_utils import (
+    build_lookback_sequences,
+    prepare_temporal_data,
+    regression_metrics,
+)
+from elm_model import RandomFeatureELMRegressor
 
 
-# interpolate function to deal with missing values and outliers
-def interpolate_nans(X):
-    """Overwrite NaNs with column value interpolations."""
-    for j in range(X.shape[1]):
-        mask_j = np.isnan(X[:, j])
-        X[mask_j, j] = np.interp(np.flatnonzero(mask_j),
-                                 np.flatnonzero(~mask_j),
-                                 X[~mask_j, j])
-    return X
+ROOT = Path(__file__).resolve().parent
+DATASET = ROOT / "Dataset" / "Dataset.csv"
+OUTPUT_DIR = ROOT / "outputs"
 
 
-# %% Fig 4.3.3 - loading and displaying dataset values
-dataset = pd.read_csv("Dataset/Dataset.csv")
-dataset.fillna(0, inplace=True)
-print(dataset)
+def train_bilstm(x_train_seq, y_train_seq, x_test_seq, epochs=100):
+    """Train a BiLSTM on training-period windows and predict holdout windows."""
+    try:
+        import tensorflow as tf
+        from tensorflow.keras import Sequential
+        from tensorflow.keras.callbacks import EarlyStopping
+        from tensorflow.keras.layers import Bidirectional, Dense, Dropout, Input, LSTM
+    except ImportError as exc:
+        raise RuntimeError(
+            "TensorFlow is required for the BiLSTM comparison. "
+            "Install the dependencies from requirements.txt."
+        ) from exc
 
-# %% Fig 4.3.4 - date-wise SO2 visualization
-plt.figure(figsize=(10, 4), dpi=100)
-plt.plot(dataset.Date[0:30], dataset.SO2[0:30], color='tab:red')
-plt.gca().set(title="Datewise SO2 Air Quality", xlabel='Date', ylabel="SO2 Values")
-plt.xticks(rotation=90)
-plt.show()
+    tf.keras.utils.set_random_seed(42)
+    lookback, n_features = x_train_seq.shape[1], x_train_seq.shape[2]
+    if len(x_train_seq) < 5 or len(x_test_seq) == 0:
+        raise ValueError(
+            "Not enough rows for the selected lookback and chronological split."
+        )
 
-# %% Fig 4.3.5 - preprocessing: extract X and Y, interpolate, normalize
-Y = dataset.values[:, 2:3]                       # label column (PM2.5)
-dataset.drop(['City'], axis=1, inplace=True)     # removing irrelevant columns
-dataset.drop(['Date'], axis=1, inplace=True)
-dataset.drop(['PM2.5'], axis=1, inplace=True)
-dataset.drop(['AQI_Bucket'], axis=1, inplace=True)
-dataset = dataset.values
-X = dataset[:, 3:dataset.shape[1] - 1]
-
-# outlier and missing values removal using interpolation
-X = interpolate_nans(X)
-
-X = sc1.fit_transform(X)
-Y = sc2.fit_transform(Y)
-print("Normalized Training Features")
-print(X)
-
-# %% Fig 4.3.6 - train/test split and metrics function
-X_train, X_test, y_train, y_test = train_test_split(X, Y, test_size=0.2)
-print("Total records found in dataset = " + str(X.shape[0]))
-print("Total features found in dataset = " + str(X.shape[1]))
-print("80% dataset for training : " + str(X_train.shape[0]))
-print("20% dataset for testing  : " + str(X_test.shape[0]))
-
-mse = []
-rmse = []
-
-
-# function to calculate MSE and other metrics
-def calculateMetrics(algorithm, predict, test_labels):
-    predict = sc2.inverse_transform(np.abs(predict))
-    test_label = sc2.inverse_transform(test_labels)
-    predict = predict.ravel()
-    test_label = test_label.ravel()
-    mse_value = mean_squared_error(test_label, predict) / 100
-    rmse_value = math.sqrt(mse_value)
-    mse.append(mse_value)
-    rmse.append(rmse_value)
-    print(algorithm + " MSE  : " + str(mse_value))
-    print(algorithm + " RMSE : " + str(rmse_value))
-    plt.plot(test_label, color='red', label='Original Air Quality PM10')
-    plt.plot(predict, color='green', label='Predicted Air Quality PM10')
-    plt.title(algorithm + ' Air Quality Prediction')
-    plt.xlabel('Test Data')
-    plt.ylabel('Predicted Air Quality')
-    plt.legend()
-    plt.show()
+    model = Sequential([
+        Input(shape=(lookback, n_features)),
+        Bidirectional(LSTM(32)),
+        Dropout(0.2),
+        Dense(1),
+    ])
+    model.compile(optimizer="adam", loss="mean_squared_error")
+    early_stopping = EarlyStopping(
+        monitor="val_loss", patience=10, restore_best_weights=True
+    )
+    model.fit(
+        x_train_seq,
+        y_train_seq,
+        validation_split=0.2,
+        shuffle=False,
+        epochs=epochs,
+        batch_size=16,
+        callbacks=[early_stopping],
+        verbose=1,
+    )
+    return model.predict(x_test_seq, verbose=0).reshape(-1), model
 
 
-# %% Fig 4.3.7 - train existing SVR algorithm
-svm_cls = svm.SVR()
-svm_cls.fit(X_train, y_train.ravel())
-predict = svm_cls.predict(X_test)
-predict = predict.reshape(-1, 1)
-calculateMetrics("Existing SVR", predict, y_test)
+def main():
+    parser = argparse.ArgumentParser(description="Compare PM2.5 regression models.")
+    parser.add_argument("--dataset", type=Path, default=DATASET)
+    parser.add_argument("--skip-bilstm", action="store_true",
+                        help="Run SVR and ELM only; does not require TensorFlow.")
+    parser.add_argument("--lookback", type=int, default=7)
+    parser.add_argument("--epochs", type=int, default=100)
+    args = parser.parse_args()
 
-# %% Fig 4.3.8 - propose GA-KELM
-elm = GeneticELMRegressor()           # creating object of genetic ELM class
-elm.fit(X_train, y_train)             # train genetic ELM on training data
-predict = elm.predict(X_test)         # perform prediction on test data
-calculateMetrics("Propose GA-KELM", predict, y_test)
+    if not args.dataset.exists():
+        raise FileNotFoundError(
+            f"Dataset not found: {args.dataset}. Obtain the original dataset, "
+            "check its licence, and place it at Dataset/Dataset.csv."
+        )
 
-# %% Fig 4.3.9 / 4.3.10 - Extension BiLSTM
-X_train1 = np.reshape(X_train, (X_train.shape[0], X_train.shape[1], 1))
-X_test1 = np.reshape(X_test, (X_test.shape[0], X_test.shape[1], 1))
+    frame = pd.read_csv(args.dataset)
+    prepared = prepare_temporal_data(frame, target_column="PM2.5")
+    y_all = np.vstack([prepared["y_train"], prepared["y_test"]])
+    x_seq, y_seq, target_indices = build_lookback_sequences(
+        prepared["x_all"], y_all, lookback=args.lookback
+    )
+    train_mask = target_indices < prepared["split_index"]
+    test_mask = target_indices >= prepared["split_index"]
+    x_train_seq, y_train_seq = x_seq[train_mask], y_seq[train_mask]
+    x_test_seq, y_test_seq = x_seq[test_mask], y_seq[test_mask]
+    test_indices = target_indices[test_mask]
 
-extension = Sequential()
-# adding BiLSTM
-extension.add(Bidirectional(LSTM(units=50,
-                                 input_shape=(X_train1.shape[1], X_train1.shape[2]),
-                                 return_sequences=True)))
-extension.add(Dropout(0.5))
-# adding another layer to filter data
-extension.add(Bidirectional(LSTM(units=50, return_sequences=True)))
-extension.add(Dropout(0.5))
-# adding another layer
-extension.add(Bidirectional(LSTM(units=50, return_sequences=True)))
-extension.add(Dropout(0.5))
-extension.add(Bidirectional(LSTM(units=50)))
-extension.add(Dropout(0.5))
-extension.add(Dense(units=1))
-extension.compile(optimizer='adam', loss='mean_squared_error')
+    if len(x_train_seq) < 5 or len(x_test_seq) == 0:
+        raise ValueError(
+            "Not enough rows for this lookback. Reduce --lookback or use a larger dataset."
+        )
 
-os.makedirs('model', exist_ok=True)
-if os.path.exists('model/extension_weights.hdf5') == False:
-    model_check_point = ModelCheckpoint(filepath='model/extension_weights.hdf5',
-                                        verbose=1, save_best_only=True)
-    extension.fit(X_train1, y_train, epochs=250, batch_size=4,
-                  validation_data=(X_test1, y_test),
-                  callbacks=[model_check_point])
-else:
-    extension = load_model('model/extension_weights.hdf5')
+    # Flatten exactly the same historical window for the two non-sequence baselines.
+    x_train_flat = x_train_seq.reshape(len(x_train_seq), -1)
+    x_test_flat = x_test_seq.reshape(len(x_test_seq), -1)
+    y_train = y_train_seq.reshape(-1)
 
-predict = extension.predict(X_test1)
-calculateMetrics("Extension BI-LSTM", predict, y_test)
+    print(f"Rows after target cleaning: {len(prepared['data'])}")
+    print(f"Predictors: {prepared['feature_columns']}")
+    print(f"Lookback: {args.lookback} prior observations")
+    print(f"Training windows: {len(x_train_seq)} | Holdout windows: {len(x_test_seq)}")
+    print("All models use the same historical feature windows.")
+    print("Imputation and scalers were fitted on training rows only.")
 
-# %% Fig 4.3.11 - comparison graph
-df = pd.DataFrame([['SVR', 'MSE', mse[0]], ['SVR', 'RMSE', rmse[0]],
-                   ['Propose GA-KELM', 'MSE', mse[1]], ['Propose GA-KELM', 'RMSE', rmse[1]],
-                   ['Extension BI-LSTM', 'MSE', mse[2]], ['Extension BI-LSTM', 'RMSE', rmse[2]]],
-                  columns=['Parameters', 'Algorithms', 'Value'])
-df.pivot(index="Parameters", columns="Algorithms", values="Value").plot(kind='bar')
-plt.title("Existing SVM, Propose GA-KELM & Extension BI-LSTM Performance Graph")
-plt.show()
+    predictions_scaled = {}
 
-# %% Fig 4.3.12 - tabular performance
-columns = ["Algorithm Name", "MSE", "RMSE"]
-values = []
-algorithm_names = ["Existing SVR", "Propose GA-KELM", "Extension BI-LSTM"]
-for i in range(len(algorithm_names)):
-    values.append([algorithm_names[i], mse[i], rmse[i]])
-temp = pd.DataFrame(values, columns=columns)
-print(temp)
+    svr = SVR()
+    svr.fit(x_train_flat, y_train)
+    predictions_scaled["SVR"] = svr.predict(x_test_flat)
 
-# %% Fig 4.3.13 - predict air quality on test data using extension BiLSTM
-dataset = pd.read_csv("Dataset/testData.csv")
-dataset.fillna(0, inplace=True)
-dataset.drop(['City'], axis=1, inplace=True)     # removing irrelevant columns
-dataset.drop(['Date'], axis=1, inplace=True)
-dataset.drop(['PM2.5'], axis=1, inplace=True)
-dataset.drop(['AQI_Bucket'], axis=1, inplace=True)
-dataset = dataset.values
-X = dataset[:, 3:dataset.shape[1] - 1]
+    elm = RandomFeatureELMRegressor(n_hidden=100, alpha=1e-3, random_state=42)
+    elm.fit(x_train_flat, y_train)
+    predictions_scaled["ELM (random hidden layer)"] = elm.predict(x_test_flat)
 
-# outlier and missing values removal using interpolation
-X = interpolate_nans(X)
-X1 = sc1.transform(X)
-X1 = np.reshape(X1, (X1.shape[0], X1.shape[1], 1))
-predict = extension.predict(X1)  # perform air quality prediction using extension BiLSTM object
-predict = sc2.inverse_transform(predict)
-for i in range(len(predict)):
-    print("Test Data = " + str(X[i]) + "=====> Predicted Air Quality : " + str(predict[i, 0]))
+    if not args.skip_bilstm:
+        bilstm_scaled, model = train_bilstm(
+            x_train_seq, y_train_seq, x_test_seq, epochs=args.epochs
+        )
+        predictions_scaled["BiLSTM"] = bilstm_scaled
+        OUTPUT_DIR.mkdir(exist_ok=True)
+        model.save(OUTPUT_DIR / "pm25_bilstm.keras")
+
+    target_scaler = prepared["target_scaler"]
+    y_test_original = target_scaler.inverse_transform(
+        y_test_seq.reshape(-1, 1)
+    ).reshape(-1)
+    results = []
+    prediction_frame = pd.DataFrame({
+        "row_index": test_indices,
+        "actual_PM2.5": y_test_original,
+    })
+
+    if "Date" in prepared["data"].columns:
+        prediction_frame.insert(
+            1, "Date",
+            prepared["data"].iloc[test_indices]["Date"].astype(str).to_numpy()
+        )
+
+    for name, prediction in predictions_scaled.items():
+        prediction_original = target_scaler.inverse_transform(
+            np.asarray(prediction).reshape(-1, 1)
+        ).reshape(-1)
+        metrics = regression_metrics(y_test_original, prediction_original)
+        results.append({"Model": name, **metrics})
+        prediction_frame[f"predicted_{name}"] = prediction_original
+
+    OUTPUT_DIR.mkdir(exist_ok=True)
+    metrics_frame = pd.DataFrame(results)
+    metrics_frame.to_csv(OUTPUT_DIR / "model_metrics.csv", index=False)
+    prediction_frame.to_csv(OUTPUT_DIR / "holdout_predictions.csv", index=False)
+
+    print("\nChronological holdout metrics (original PM2.5 units):")
+    print(metrics_frame.to_string(index=False))
+
+    if "BiLSTM" in predictions_scaled:
+        plt.figure(figsize=(11, 5))
+        plt.plot(y_test_original, label="Measured PM2.5")
+        plt.plot(prediction_frame["predicted_BiLSTM"], label="Predicted PM2.5")
+        plt.title("BiLSTM PM2.5 estimation on chronological holdout")
+        plt.xlabel("Holdout observation")
+        plt.ylabel("PM2.5")
+        plt.legend()
+        plt.tight_layout()
+        plt.savefig(OUTPUT_DIR / "bilstm_holdout_comparison.png", dpi=150)
+        plt.close()
+
+    print(f"\nSaved outputs to: {OUTPUT_DIR}")
+
+
+if __name__ == "__main__":
+    main()
