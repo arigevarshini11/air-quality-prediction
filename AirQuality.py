@@ -1,8 +1,9 @@
-"""Chronological PM2.5 regression comparison.
+"""Chronological PM2.5 regression comparison using common lookback windows.
 
 Run from the repository root after placing Dataset/Dataset.csv in place.
-The final chronological holdout is used only for reporting; the BiLSTM
-validation split is drawn from the earlier training period.
+All compared models receive the same historical feature windows and predict
+the target at the end of each window. The final chronological holdout is not
+used for training or validation.
 """
 from __future__ import annotations
 
@@ -27,8 +28,8 @@ DATASET = ROOT / "Dataset" / "Dataset.csv"
 OUTPUT_DIR = ROOT / "outputs"
 
 
-def train_bilstm(x_all, y_all, split_index, lookback=7, epochs=100):
-    """Train a BiLSTM on pre-holdout sequences; return test predictions."""
+def train_bilstm(x_train_seq, y_train_seq, x_test_seq, epochs=100):
+    """Train a BiLSTM on training-period windows and predict holdout windows."""
     try:
         import tensorflow as tf
         from tensorflow.keras import Sequential
@@ -41,21 +42,14 @@ def train_bilstm(x_all, y_all, split_index, lookback=7, epochs=100):
         ) from exc
 
     tf.keras.utils.set_random_seed(42)
-    x_seq, y_seq, target_indices = build_lookback_sequences(
-        x_all, y_all, lookback=lookback
-    )
-    train_mask = target_indices < split_index
-    test_mask = target_indices >= split_index
-    x_train_seq, y_train_seq = x_seq[train_mask], y_seq[train_mask]
-    x_test_seq = x_seq[test_mask]
-
+    lookback, n_features = x_train_seq.shape[1], x_train_seq.shape[2]
     if len(x_train_seq) < 5 or len(x_test_seq) == 0:
         raise ValueError(
-            "Not enough rows for the selected BiLSTM lookback and chronological split."
+            "Not enough rows for the selected lookback and chronological split."
         )
 
     model = Sequential([
-        Input(shape=(lookback, x_all.shape[1])),
+        Input(shape=(lookback, n_features)),
         Bidirectional(LSTM(32)),
         Dropout(0.2),
         Dense(1),
@@ -94,37 +88,66 @@ def main():
 
     frame = pd.read_csv(args.dataset)
     prepared = prepare_temporal_data(frame, target_column="PM2.5")
-    x_train, x_test = prepared["x_train"], prepared["x_test"]
-    y_train, y_test = prepared["y_train"].reshape(-1), prepared["y_test"].reshape(-1)
-    target_scaler = prepared["target_scaler"]
+    y_all = np.vstack([prepared["y_train"], prepared["y_test"]])
+    x_seq, y_seq, target_indices = build_lookback_sequences(
+        prepared["x_all"], y_all, lookback=args.lookback
+    )
+    train_mask = target_indices < prepared["split_index"]
+    test_mask = target_indices >= prepared["split_index"]
+    x_train_seq, y_train_seq = x_seq[train_mask], y_seq[train_mask]
+    x_test_seq, y_test_seq = x_seq[test_mask], y_seq[test_mask]
+    test_indices = target_indices[test_mask]
+
+    if len(x_train_seq) < 5 or len(x_test_seq) == 0:
+        raise ValueError(
+            "Not enough rows for this lookback. Reduce --lookback or use a larger dataset."
+        )
+
+    # Flatten exactly the same historical window for the two non-sequence baselines.
+    x_train_flat = x_train_seq.reshape(len(x_train_seq), -1)
+    x_test_flat = x_test_seq.reshape(len(x_test_seq), -1)
+    y_train = y_train_seq.reshape(-1)
 
     print(f"Rows after target cleaning: {len(prepared['data'])}")
     print(f"Predictors: {prepared['feature_columns']}")
-    print(f"Training rows: {len(x_train)} | Holdout rows: {len(x_test)}")
-    print("Split: chronological; scalers and imputation medians fitted on training rows only.")
+    print(f"Lookback: {args.lookback} prior observations")
+    print(f"Training windows: {len(x_train_seq)} | Holdout windows: {len(x_test_seq)}")
+    print("All models use the same historical feature windows.")
+    print("Imputation and scalers were fitted on training rows only.")
 
     predictions_scaled = {}
+
     svr = SVR()
-    svr.fit(x_train, y_train)
-    predictions_scaled["SVR"] = svr.predict(x_test)
+    svr.fit(x_train_flat, y_train)
+    predictions_scaled["SVR"] = svr.predict(x_test_flat)
 
     elm = RandomFeatureELMRegressor(n_hidden=100, alpha=1e-3, random_state=42)
-    elm.fit(x_train, y_train)
-    predictions_scaled["ELM (random hidden layer)"] = elm.predict(x_test)
+    elm.fit(x_train_flat, y_train)
+    predictions_scaled["ELM (random hidden layer)"] = elm.predict(x_test_flat)
 
     if not args.skip_bilstm:
-        y_all = np.vstack([prepared["y_train"], prepared["y_test"]])
         bilstm_scaled, model = train_bilstm(
-            prepared["x_all"], y_all, prepared["split_index"],
-            lookback=args.lookback, epochs=args.epochs
+            x_train_seq, y_train_seq, x_test_seq, epochs=args.epochs
         )
         predictions_scaled["BiLSTM"] = bilstm_scaled
         OUTPUT_DIR.mkdir(exist_ok=True)
         model.save(OUTPUT_DIR / "pm25_bilstm.keras")
 
-    y_test_original = target_scaler.inverse_transform(y_test.reshape(-1, 1)).reshape(-1)
+    target_scaler = prepared["target_scaler"]
+    y_test_original = target_scaler.inverse_transform(
+        y_test_seq.reshape(-1, 1)
+    ).reshape(-1)
     results = []
-    prediction_frame = pd.DataFrame({"actual_PM2.5": y_test_original})
+    prediction_frame = pd.DataFrame({
+        "row_index": test_indices,
+        "actual_PM2.5": y_test_original,
+    })
+
+    if "Date" in prepared["data"].columns:
+        prediction_frame.insert(
+            1, "Date",
+            prepared["data"].iloc[test_indices]["Date"].astype(str).to_numpy()
+        )
 
     for name, prediction in predictions_scaled.items():
         prediction_original = target_scaler.inverse_transform(

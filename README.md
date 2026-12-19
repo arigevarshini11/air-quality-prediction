@@ -70,7 +70,7 @@ The script prints metrics for SVR, the random-feature ELM baseline, and (unless 
 6. Transform the held-out test data with the already-fitted training transformations.
 7. Report MSE, RMSE, and MAE in the original PM2.5 units.
 
-The BiLSTM uses rolling lookback windows of historical feature rows. Its validation data is taken from the training period; the final chronological test period is not used as validation data.
+All three models use the same rolling lookback windows of historical feature rows so the holdout comparison uses the same input information. The BiLSTM validation split is taken only from training-period windows; the final chronological test period is not used for training or model selection. This setup estimates PM2.5 from past pollutant-feature observations; it is not a demonstrated real-time deployment or a guarantee of future forecast performance.
 
 ## Metrics
 
@@ -82,7 +82,7 @@ No model performance values are published in this README because the original da
 
 ## Tests
 
-The preprocessing and metric utilities have offline unit tests:
+The preprocessing, sequence-window, metric, and ELM utilities have offline unit tests:
 
 ```bash
 python -m pip install -r requirements-dev.txt
